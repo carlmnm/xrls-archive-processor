@@ -20,8 +20,8 @@ Opcional:   pip install certifi  (certificados SSL atualizados)
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
-import math
 import os
 import random
 import re
@@ -46,7 +46,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Optional
 
-VERSAO = "6.2"
+VERSAO = "6.3"
 DATA_VERSAO = "Novembro 2026"
 
 EXTENSOES_VIDEO = {".mkv", ".mp4", ".avi", ".mov", ".wmv", ".m4v", ".webm", ".ts", ".flv", ".mpg", ".mpeg"}
@@ -432,7 +432,6 @@ def executar_ffmpeg(cmd: "list[str]", duracao: float, rotulo: str) -> None:
         if fracao is None:
             escrever(f"  {rotulo:<14} {pintar('decorrido ' + fmt_tempo(decorrido), CINZA)}")
         elif fracao >= 0.995:
-            # O vídeo já foi lido por inteiro; falta gravar o final (e, se ativado, otimizar o MP4).
             if not inicio_final:
                 inicio_final.append(time.monotonic())
             espera = fmt_tempo(time.monotonic() - inicio_final[0])
@@ -524,8 +523,8 @@ def formatar_nome(titulo: str, ano: Optional[int], formato: str, minusculo: bool
 
 def detectar_idioma(nome_arquivo: str, padrao: str) -> str:
     stem = Path(nome_arquivo).stem.lower()
-    m = re.search(r"[._\-\s\[(](pt[-_]?br|ptbr|pob|por|pt|portuguese|eng|en|english|spa|es|spanish|"
-                  r"fre|fra|fr|ger|deu|de|ita|it|jpn|ja|kor|ko|rus|ru|chi|zho|zh)[\])]?$", stem)
+    m = re.search(r"[._\-\s\[\(](pt[-_]?br|ptbr|pob|por|pt|portuguese|eng|en|english|spa|es|spanish|"
+                  r"fre|fra|fr|ger|deu|de|ita|it|jpn|ja|kor|ko|rus|ru|chi|zho|zh)[\]\)]?$", stem)
     if not m:
         return padrao
     return normalizar_idioma(m.group(1).replace("_", "-"))
@@ -656,8 +655,12 @@ document.querySelectorAll("figure").forEach(function (f) {
       document.querySelectorAll("figure").forEach(function (x) { x.classList.remove("escolhido"); });
       f.classList.add("escolhido");
       const a = document.getElementById("aviso");
-      a.textContent = "Pôster " + n + " escolhido. Pode voltar ao terminal.";
+      a.textContent = "Pôster " + n + " escolhido. Fechando janela…";
       a.classList.add("on");
+      setTimeout(function () {
+        try { window.close(); } catch (err) {}
+        a.textContent = "Pôster " + n + " escolhido. Pode fechar esta aba e voltar ao terminal.";
+      }, 350);
     } catch (e) {
       alert("Não consegui falar com o programa. Digite o número no terminal.");
     }
@@ -668,7 +671,7 @@ document.querySelectorAll("figure").forEach(function (f) {
 
 
 def html_galeria(titulo: str, posters: "list[dict]", clicavel: bool) -> str:
-    """Página com os pôsteres numerados. Se 'clicavel', o clique é enviado ao terminal."""
+    """Página com os pôsteres numerados. Se 'clicavel', o clique é enviado ao terminal e tenta fechar a aba."""
     cartoes = []
     for i, p in enumerate(posters, 1):
         idioma = p.get("iso_639_1")
@@ -676,7 +679,7 @@ def html_galeria(titulo: str, posters: "list[dict]", clicavel: bool) -> str:
         cartoes.append(
             f'<figure data-n="{i}"><img loading="lazy" src="{TMDB_IMG}/w342{escape(p["file_path"])}" alt="Pôster {i}">'
             f'<span class="n">{i}</span><figcaption>{rotulo} · {p.get("width")}×{p.get("height")}</figcaption></figure>')
-    dica_pagina = ("Clique no pôster escolhido e volte ao terminal." if clicavel
+    dica_pagina = ("Clique no pôster escolhido (a janela tenta fechar sozinha e avisa o terminal)." if clicavel
                    else "Volte ao terminal e digite o número do pôster escolhido.")
     return (MODELO_GALERIA.replace("__TITULO__", escape(titulo)).replace("__CARTOES__", "".join(cartoes))
             .replace("__CLASSE__", "clicavel" if clicavel else "").replace("__DICA__", dica_pagina)
@@ -1351,22 +1354,22 @@ def planejar_legendas_embutidas(midia: Midia) -> "tuple[list[int], list[int]]":
     return extrair, manter
 
 
-def buscar_legenda_online(midia: Midia, sessao: Sessao, titulo: str, ano: Optional[int]) -> Optional[LegendaExterna]:
-    """Busca no OpenSubtitles (hash do arquivo, ID do TMDB e nome), deixa escolher e baixa."""
+def buscar_legenda_online(midia: Midia, sessao: Sessao, titulo: str, ano: Optional[int]) -> "list[LegendaExterna]":
+    """Busca no OpenSubtitles (hash do arquivo, ID do TMDB e nome), deixa escolher uma ou várias e baixa."""
     api = sessao.opensubtitles
     if api is None:
         aviso("Chave do OpenSubtitles não configurada (rode com --setup).")
-        return None
+        return []
     idioma = sessao.cfg.idioma_busca
     print(pintar(f"  Buscando legendas ({idioma}) no OpenSubtitles…", CINZA))
     try:
         candidatas = api.buscar(idioma, hash_opensubtitles(midia.caminho), sessao.tmdb_id, titulo, ano)
     except ErroProcessamento as e:
         aviso(str(e))
-        return None
+        return []
     if not candidatas:
         aviso("Nenhuma legenda encontrada.")
-        return None
+        return []
     for i, c in enumerate(candidatas, 1):
         nome_idioma = IDIOMAS.get(c.idioma, c.idioma.upper())
         print(f"  {pintar(f'{i:>3}', CIANO, NEGRITO)}  {pintar(nome_idioma, NEGRITO)}  {pintar(abreviar(c.release, 46), CINZA)}")
@@ -1381,25 +1384,35 @@ def buscar_legenda_online(midia: Midia, sessao: Sessao, titulo: str, ano: Option
             marcas.append(pintar("tradução automática", AMARELO))
         if marcas:
             print("       " + " · ".join(marcas))
-    dica("Enter = 1 · número · n = nenhuma")
+    dica("Enter = 1 · número(s) (ex: 1,2 ou 1-3) · n = nenhuma")
+    validos = list(range(1, len(candidatas) + 1))
     while True:
-        r = perguntar("Qual baixar?", "1").lower()
+        r = perguntar("Qual(is) baixar?", "1").strip().lower()
         if r in {"n", "nenhuma"}:
-            return None
-        if r.isdigit() and 1 <= int(r) <= len(candidatas):
+            return []
+        escolhidos = parse_selecao(r, validos)
+        if escolhidos:
             break
-    escolhida = candidatas[int(r) - 1]
-    temporario = sessao.arquivo_temp(".srt")
-    try:
-        restantes = api.baixar(escolhida.file_id, temporario)
-    except ErroProcessamento as e:
-        aviso(str(e))
-        return None
-    nome_escolhido = IDIOMAS.get(escolhida.idioma, escolhida.idioma.upper())
-    ok(f"Legenda baixada ({nome_escolhido})" + (f" · {restantes} downloads restantes hoje" if restantes is not None else ""))
-    nome = sanitizar(escolhida.release)[:60] or "legenda_online"
-    return LegendaExterna(Path(nome + ".srt"), garantir_utf8(temporario, sessao), escolhida.idioma,
-                          sincronizar=not escolhida.hash_ok, confirmada=escolhida.hash_ok)
+        aviso("Escolha inválida.")
+
+    baixadas: "list[LegendaExterna]" = []
+    for idx in escolhidos:
+        escolhida = candidatas[idx - 1]
+        temporario = sessao.arquivo_temp(".srt")
+        try:
+            restantes = api.baixar(escolhida.file_id, temporario)
+        except ErroProcessamento as e:
+            aviso(f"[{idx}] {e}")
+            continue
+        nome_escolhido = IDIOMAS.get(escolhida.idioma, escolhida.idioma.upper())
+        ok(f"[{idx}] Legenda baixada ({nome_escolhido})"
+           + (f" · {restantes} downloads restantes hoje" if restantes is not None else ""))
+        nome = sanitizar(escolhida.release)[:60] or f"legenda_online_{idx}"
+        baixadas.append(LegendaExterna(
+            Path(nome + ".srt"), garantir_utf8(temporario, sessao), escolhida.idioma,
+            sincronizar=not escolhida.hash_ok, confirmada=escolhida.hash_ok
+        ))
+    return baixadas
 
 
 def _interpretar_legendas(resposta: str, candidatas: "list[Path]", pasta: Path) -> "tuple[list[Path], bool]":
@@ -1448,9 +1461,7 @@ def planejar_legendas_externas(midia: Midia, sessao: Sessao, titulo: str = "",
         idioma = normalizar_idioma(perguntar(f"Idioma de '{abreviar(p.name, 40)}'", sugerido))
         externas.append(LegendaExterna(p, garantir_utf8(p, sessao), idioma))
     if online:
-        baixada = buscar_legenda_online(midia, sessao, titulo, ano)
-        if baixada:
-            externas.append(baixada)
+        externas.extend(buscar_legenda_online(midia, sessao, titulo, ano))
     return externas
 
 
@@ -1504,6 +1515,8 @@ def planejar(fonte: Path, apenas_capa: bool, sessao: Sessao, posicao: int, total
 def sincronizar_legenda(leg: LegendaExterna, video: Path, sessao: Sessao) -> bool:
     """Alinha a legenda ao áudio do vídeo. Se algo falhar, mantém a original (como o script do mpv)."""
     ferramenta = achar_ferramenta_sync(sessao.cfg.ferramenta_sync)
+    if not ferramenta and sessao.cfg.ferramenta_sync == "nenhum":
+        return False  # o usuário desligou a sincronização
     if not ferramenta:
         aviso("Sem alass/ffsubsync instalado: usando a legenda como veio (pode estar fora de tempo).")
         return False
@@ -1546,14 +1559,15 @@ def modo_legenda(arquivos: "list[Path]", sessao: Sessao) -> None:
                 pass
         try:
             midia = Midia(fonte, 0.0, fonte.stat().st_size, "", 0, 0)
-            leg = buscar_legenda_online(midia, sessao, titulo, ano)
-            if not leg:
+            baixadas = buscar_legenda_online(midia, sessao, titulo, ano)
+            if not baixadas:
                 continue
-            if leg.sincronizar:
-                sincronizar_legenda(leg, fonte, sessao)
-            destino = proximo_livre(fonte.with_name(f"{fonte.stem}.{leg.idioma}.srt"))
-            shutil.copyfile(leg.arquivo, destino)
-            ok(f"Legenda salva em {destino}")
+            for leg in baixadas:
+                if leg.sincronizar:
+                    sincronizar_legenda(leg, fonte, sessao)
+                destino = proximo_livre(fonte.with_name(f"{fonte.stem}.{leg.idioma}.srt"))
+                shutil.copyfile(leg.arquivo, destino)
+                ok(f"Legenda salva em {destino}")
         except KeyboardInterrupt:
             aviso("Cancelado.")
             break
@@ -1577,6 +1591,7 @@ def resumir(jobs: "list[Job]", sessao: Sessao) -> "list[str]":
         audios = ", ".join("copiar" if a.codec in CODECS_AUDIO_COPIAVEIS else f"{a.codec}→aac" for a in m.audio) or "nenhum"
         print(f"     {pintar('vídeo', CINZA)}   {video}")
         print(f"     {pintar('áudio', CINZA)}   {audios}")
+
         def rotulo_externa(l: LegendaExterna) -> str:
             extra = " · confere com o arquivo ✓" if l.confirmada else (" · será sincronizada" if l.sincronizar else "")
             return f"{l.idioma} ({l.origem.name}{extra})"
@@ -1591,7 +1606,8 @@ def resumir(jobs: "list[Job]", sessao: Sessao) -> "list[str]":
         elif politica != "manter" and m.caminho.parent == sessao.pasta:
             destino_orig = f"pasta '{ARQUIVO_ORIGINAIS}'" if politica == "mover" else "APAGADO"
             print(f"     {pintar('original', CINZA)} {destino_orig}")
-    if any(l.sincronizar for j in jobs for l in j.externas) and not achar_ferramenta_sync(sessao.cfg.ferramenta_sync):
+    if any(l.sincronizar for j in jobs for l in j.externas) and sessao.cfg.ferramenta_sync != "nenhum" \
+            and not achar_ferramenta_sync(sessao.cfg.ferramenta_sync):
         avisos.append("Legenda baixada precisa de sincronização, mas não achei alass nem ffsubsync: ela entra como veio.")
     try:
         livre = shutil.disk_usage(sessao.pasta).free
@@ -1652,8 +1668,14 @@ def montar_comando(job: Job, saida: Path, otimizar_streaming: bool = False) -> "
     if faixas:
         cmd += ["-c:s", "mov_text"]
         padrao = next((n for n, (idioma, _) in enumerate(faixas) if idioma in {"por", "pob"}), 0)
+        nomes: "list[str]" = []
+        vezes: "dict[str, int]" = {}
+        for idioma, titulo in faixas:  # duas legendas no mesmo idioma viram "Nome" e "Nome 2"
+            base = titulo or IDIOMAS.get(idioma, idioma.upper())
+            vezes[base] = vezes.get(base, 0) + 1
+            nomes.append(base if vezes[base] == 1 else f"{base} {vezes[base]}")
         for n, (idioma, titulo) in enumerate(faixas):
-            nome = titulo or IDIOMAS.get(idioma, idioma.upper())
+            nome = nomes[n]
             # O MP4 descarta a tag "title"; o nome visível da faixa vai em "handler_name".
             cmd += [f"-metadata:s:s:{n}", f"language={idioma}", f"-metadata:s:s:{n}", f"handler_name={nome}",
                     f"-disposition:s:{n}", "default" if n == padrao else "0"]
@@ -1803,6 +1825,10 @@ ARTE_TITULO = [
 ]
 
 BANNER_LARGURA = 76
+CARACTERES_RUIDO = r"!@#$%&*+-=?/\|<>[]{}~^0123456789"
+VERDE_HACKER = "\033[38;2;0;230;70m"        # logo já decodificada
+VERDE_BRILHO = "\033[1;38;2;190;255;205m"   # caractere que acabou de ser decodificado
+VERDE_RUIDO = "\033[38;2;0;105;35m"         # ruído ainda não decodificado
 
 
 def montar_banner() -> "list[str]":
@@ -1817,37 +1843,119 @@ def montar_banner() -> "list[str]":
     return [" " + "▄" * (BANNER_LARGURA + 2), *corpo, " " + "▀" * (BANNER_LARGURA + 2)]
 
 
-def exibir_banner(animar: bool, duracao: float = 1.6, fps: int = 25) -> None:
+def _colorir(pares: "list[tuple[str, str]]") -> str:
+    """Junta (estilo, caractere) emitindo o código de cor só quando o estilo muda."""
+    saida, atual = [], ""
+    for estilo, ch in pares:
+        if ch != " ":
+            if estilo != atual:
+                saida.append(estilo)
+                atual = estilo
+        saida.append(ch)
+    saida.append(RESET)
+    return "".join(saida)
+
+
+@contextlib.contextmanager
+def _modo_tecla():
+    """Linux/macOS: deixa o terminal detectar uma tecla sem precisar de Enter (e restaura depois)."""
+    if os.name == "nt" or not sys.stdin.isatty():
+        yield
+        return
+    import termios
+    import tty
+    fd = sys.stdin.fileno()
+    antigo = termios.tcgetattr(fd)
+    try:
+        tty.setcbreak(fd)
+        yield
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, antigo)
+
+
+def tecla_pressionada() -> bool:
+    """True (e consome a tecla) se o usuário apertou algo desde a última checagem."""
+    try:
+        if not sys.stdin.isatty():
+            return False
+        if os.name == "nt":
+            import msvcrt
+            if msvcrt.kbhit():
+                while msvcrt.kbhit():
+                    msvcrt.getwch()
+                return True
+            return False
+        import select
+        if select.select([sys.stdin], [], [], 0)[0]:
+            os.read(sys.stdin.fileno(), 1024)
+            return True
+    except (OSError, ValueError):
+        pass
+    return False
+
+
+def exibir_banner(animar: bool, duracao: float = 1.8, fps: int = 20) -> None:
     linhas = montar_banner()
     if largura_terminal() < BANNER_LARGURA + 4:
-        print(pintar(f"\n XRLS ARCHIVE · {VERSAO}", NEGRITO, CIANO))
+        print(pintar(f"\nXRLS ARCHIVE · {VERSAO}", NEGRITO, VERDE_HACKER))
         return
-    if not COR:
+    if not COR:  # sem suporte a cores/comandos de cursor: logo simples, sem efeito
         print("\n".join(linhas))
         return
 
-    fr, fg, fb = (random.uniform(0.05, 0.15) for _ in range(3))
-    pr, pg, pb = (random.uniform(0, 6.28) for _ in range(3))
-
-    def quadro(deslocamento: float) -> str:
-        cores = []
-        for col in range(len(linhas[0])):
-            x = col - deslocamento
-            r, g, b = (int(math.sin(f * x + p) * 127 + 128) for f, p in ((fr, pr), (fg, pg), (fb, pb)))
-            cores.append(f"\033[38;2;{r};{g};{b}m")
-        return "\n".join("".join(c + ch if ch != " " else " " for c, ch in zip(cores, l)) + RESET for l in linhas)
-
-    if not animar:
-        print(quadro(0))
+    texto_final = "\n".join(_colorir([(VERDE_HACKER, ch) for ch in linha]) for linha in linhas)
+    if not animar or not sys.stdout.isatty():
+        print(texto_final)
         return
-    sys.stdout.write("\033[?25l" + "\n" * len(linhas))
-    try:
-        for frame in range(int(duracao * fps)):
-            sys.stdout.write(f"\033[{len(linhas)}A\r{quadro(frame * 2.0)}\n")
+
+    rng = random.Random()
+    total_quadros = max(1, int(duracao * fps))
+    largura_max = max((len(l) for l in linhas), default=1)
+
+    limites: "list[list[float]]" = []
+    for linha in linhas:
+        linha_limites: "list[float]" = []
+        for c, ch in enumerate(linha):
+            if ch == " ":
+                linha_limites.append(0.0)
+            else:
+                progresso_horiz = c / max(1, largura_max - 1)
+                variacao = rng.uniform(-0.20, 0.20)
+                t_resolver = max(0.18, min(0.97, 0.24 + 0.56 * progresso_horiz + variacao))
+                linha_limites.append(t_resolver)
+        limites.append(linha_limites)
+
+    recente = 3.0 / total_quadros  # por ~3 quadros o caractere decodificado brilha
+
+    def montar_quadro(progresso: float) -> str:
+        saida_linhas: "list[str]" = []
+        for r, linha in enumerate(linhas):
+            pares: "list[tuple[str, str]]" = []
+            for c, ch in enumerate(linha):
+                limite = limites[r][c]
+                if ch == " ":
+                    pares.append(("", " "))
+                elif progresso >= limite:
+                    pares.append((VERDE_BRILHO if progresso - limite < recente else VERDE_HACKER, ch))
+                else:
+                    pares.append((VERDE_RUIDO, rng.choice(CARACTERES_RUIDO)))
+            saida_linhas.append(_colorir(pares))
+        return "\n".join(saida_linhas)
+
+    with _modo_tecla():
+        sys.stdout.write("\033[?25l" + "\n" * len(linhas))
+        try:
+            for frame in range(total_quadros):
+                if tecla_pressionada():  # qualquer tecla pula a animação
+                    break
+                progresso = (frame + 1) / total_quadros
+                sys.stdout.write(f"\033[{len(linhas)}A\r{montar_quadro(progresso)}\n")
+                sys.stdout.flush()
+                time.sleep(1.0 / fps)
+            sys.stdout.write(f"\033[{len(linhas)}A\r{texto_final}\n")
             sys.stdout.flush()
-            time.sleep(1.0 / fps)
-    finally:
-        sys.stdout.write("\033[?25h")
+        finally:
+            sys.stdout.write("\033[?25h")
 
 
 def verificar_dependencias() -> None:
