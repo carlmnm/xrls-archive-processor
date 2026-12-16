@@ -3,8 +3,9 @@
 XRLS Archive — Processador de filmes
 ====================================
 
-Converte vídeos para MP4, embute legendas e adiciona capas (pôsteres do TMDB)
-em UMA única passada do FFmpeg.
+Converte vídeos para MP4 (sempre MP4), embute legendas e adiciona capas
+(pôsteres do TMDB) em UMA única passada do FFmpeg. O que já cabe no MP4 é copiado
+sem perda; só o que não cabe (por exemplo áudio DTS-HD) é recodificado.
 
 Uso:
     python processor6.py                       modo interativo
@@ -46,17 +47,23 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Optional
 
-VERSAO = "6.3"
-DATA_VERSAO = "Novembro 2026"
+VERSAO = "6.6"
+DATA_VERSAO = "Dezembro 2026"
 
 EXTENSOES_VIDEO = {".mkv", ".mp4", ".avi", ".mov", ".wmv", ".m4v", ".webm", ".ts", ".flv", ".mpg", ".mpeg"}
 EXTENSOES_LEGENDA = {".srt", ".ass", ".ssa", ".vtt"}
 EXTENSOES_IMAGEM = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 
-# O que o contêiner MP4 aceita sem recodificar (conservador, pensando em TVs/Fire Stick)
+# O que o MP4 guarda sem recodificar (conservador, pensando em TVs/Fire Stick)
 CODECS_VIDEO_COPIAVEIS = {"h264", "hevc", "mpeg4"}
 CODECS_AUDIO_COPIAVEIS = {"aac", "ac3", "eac3", "mp3"}
+# Áudio de Blu-ray que o MP4 não guarda: vira AC3 (640k no 5.1), que TVs e receivers decodificam como 5.1.
+# Qualquer outro áudio fora da lista acima vira AAC.
+CODECS_AUDIO_PARA_AC3 = {"dts", "truehd", "mlp"}
+# Legendas de texto podem ser extraídas para .srt. As de imagem (PGS, VobSub) não cabem no MP4.
 CODECS_LEGENDA_TEXTO = {"subrip", "srt", "ass", "ssa", "mov_text", "webvtt", "text"}
+CODECS_LEGENDA_CONVERTER = {"mov_text", "webvtt", "text"}
+RE_CAPA_ANEXO = re.compile(r"^(small_)?cover(_land)?\.(jpe?g|png|webp)$", re.IGNORECASE)
 
 TMDB_API = "https://api.themoviedb.org/3"
 TMDB_IMG = "https://image.tmdb.org/t/p"
@@ -277,12 +284,12 @@ class Config:
     abrir_galeria: bool = True
     idioma_legenda_padrao: str = "por"
     formato_nome: str = "{titulo}_{ano}"
+    otimizar_streaming: bool = False      # faststart: reescreve o MP4 no fim (mais lento, melhor para streaming HTTP)
     nome_minusculo: bool = True           # sugestões em minúsculas e separadas por "_"
     opensubtitles_api_key: str = ""
     idioma_busca: str = "pt-br"           # idioma das legendas buscadas online
     buscar_legenda_online: bool = True    # sugere a busca quando o filme ainda não tem legenda em português
     ferramenta_sync: str = "auto"         # auto | nenhum | nome/caminho do alass ou ffsubsync
-    otimizar_streaming: bool = False      # faststart: reescreve o MP4 no fim (mais lento, melhor para streaming HTTP)
 
     @classmethod
     def carregar(cls) -> "tuple[Config, bool]":
@@ -336,6 +343,10 @@ class Midia:
     altura: int
     audio: "list[Faixa]" = field(default_factory=list)
     legendas: "list[Faixa]" = field(default_factory=list)
+    capas: int = 0  # capas já embutidas (no MKV o ffprobe as mostra como vídeo "attached_pic")
+    capa_idx: Optional[int] = None  # posição da primeira capa entre as faixas de vídeo (para extraí-la)
+    capa_ext: str = ".jpg"
+    videos: int = 1  # faixas de vídeo de verdade (sem contar capas)
 
     @property
     def video_copiavel(self) -> bool:
@@ -357,11 +368,19 @@ def sondar(caminho: Path) -> Midia:
 
     video = None
     audio, legendas = [], []
+    capas, n_video, reais, capa_idx, capa_ext = 0, 0, 0, None, ".jpg"
     for s in dados.get("streams", []):
         tags = s.get("tags") or {}
         tipo = s.get("codec_type")
-        if tipo == "video" and not (s.get("disposition") or {}).get("attached_pic"):
-            video = video or s
+        if tipo == "video":
+            if (s.get("disposition") or {}).get("attached_pic"):
+                capas += 1
+                if capa_idx is None and s.get("codec_name") in {"mjpeg", "png"}:
+                    capa_idx, capa_ext = n_video, (".png" if s.get("codec_name") == "png" else ".jpg")
+            else:
+                video = video or s
+                reais += 1
+            n_video += 1
         elif tipo == "audio":
             audio.append(Faixa(s.get("codec_name", "?"), tags.get("language", "und"), tags.get("title", ""),
                                int(s.get("channels") or 0)))
@@ -377,7 +396,7 @@ def sondar(caminho: Path) -> Midia:
         duracao = 0.0
     return Midia(caminho, duracao, int(fmt.get("size") or caminho.stat().st_size),
                  video.get("codec_name", "?"), int(video.get("width") or 0), int(video.get("height") or 0),
-                 audio, legendas)
+                 audio, legendas, capas, capa_idx, capa_ext, max(reais, 1))
 
 
 CHAVES_PROGRESSO = {"frame", "fps", "bitrate", "total_size", "out_time_us", "out_time_ms", "out_time",
@@ -604,11 +623,20 @@ class TMDB:
         return resultados[:5]
 
     def posters(self, filme_id: int) -> "list[dict]":
-        dados = self._get(f"/movie/{filme_id}/images", {"language": "pt-BR", "include_image_language": "pt,en,null"})
-        ordem = {"pt": 0, "en": 1, None: 2}
-        posters = dados.get("posters") or []
-        posters.sort(key=lambda p: (ordem.get(p.get("iso_639_1"), 3), -(p.get("vote_average") or 0)))
-        return posters[:12]
+        """Os 10 pôsteres mais relevantes, de qualquer idioma (e os sem texto).
+
+        Sem o parâmetro 'language' o TMDB devolve as imagens de todos os idiomas. A relevância é a nota
+        média ajustada pelo número de votos (um pôster com 1 voto nota 10 não passa à frente de um com
+        50 votos nota 8); em caso de empate, vence a de maior resolução.
+        """
+        posters = self._get(f"/movie/{filme_id}/images").get("posters") or []
+
+        def relevancia(p: dict) -> float:
+            votos, media = p.get("vote_count") or 0, p.get("vote_average") or 0
+            return (votos * media + 3 * 5.5) / (votos + 3)
+
+        posters.sort(key=lambda p: (-relevancia(p), -(p.get("width") or 0)))
+        return posters[:10]
 
     def baixar_poster(self, file_path: str, destino: Path) -> None:
         destino.write_bytes(self._baixar(f"{TMDB_IMG}/original{file_path}"))
@@ -655,12 +683,11 @@ document.querySelectorAll("figure").forEach(function (f) {
       document.querySelectorAll("figure").forEach(function (x) { x.classList.remove("escolhido"); });
       f.classList.add("escolhido");
       const a = document.getElementById("aviso");
-      a.textContent = "Pôster " + n + " escolhido. Fechando janela…";
+      a.textContent = "Pôster " + n + " escolhido. Minimizando a janela…";
       a.classList.add("on");
       setTimeout(function () {
-        try { window.close(); } catch (err) {}
-        a.textContent = "Pôster " + n + " escolhido. Pode fechar esta aba e voltar ao terminal.";
-      }, 350);
+        a.textContent = "Pôster " + n + " escolhido. Pode voltar ao terminal.";
+      }, 1500);
     } catch (e) {
       alert("Não consegui falar com o programa. Digite o número no terminal.");
     }
@@ -671,7 +698,7 @@ document.querySelectorAll("figure").forEach(function (f) {
 
 
 def html_galeria(titulo: str, posters: "list[dict]", clicavel: bool) -> str:
-    """Página com os pôsteres numerados. Se 'clicavel', o clique é enviado ao terminal e tenta fechar a aba."""
+    """Página com os pôsteres numerados. Se 'clicavel', o clique é enviado ao terminal."""
     cartoes = []
     for i, p in enumerate(posters, 1):
         idioma = p.get("iso_639_1")
@@ -679,7 +706,7 @@ def html_galeria(titulo: str, posters: "list[dict]", clicavel: bool) -> str:
         cartoes.append(
             f'<figure data-n="{i}"><img loading="lazy" src="{TMDB_IMG}/w342{escape(p["file_path"])}" alt="Pôster {i}">'
             f'<span class="n">{i}</span><figcaption>{rotulo} · {p.get("width")}×{p.get("height")}</figcaption></figure>')
-    dica_pagina = ("Clique no pôster escolhido (a janela tenta fechar sozinha e avisa o terminal)." if clicavel
+    dica_pagina = ("Clique no pôster escolhido: o terminal é avisado e esta janela é minimizada." if clicavel
                    else "Volte ao terminal e digite o número do pôster escolhido.")
     return (MODELO_GALERIA.replace("__TITULO__", escape(titulo)).replace("__CARTOES__", "".join(cartoes))
             .replace("__CLASSE__", "clicavel" if clicavel else "").replace("__DICA__", dica_pagina)
@@ -745,6 +772,47 @@ class ServidorGaleria:
         self._http.server_close()
 
 
+def minimizar_navegador(trecho_titulo: str) -> None:
+    """Minimiza a janela do navegador cujo título contém 'trecho_titulo' (melhor esforço).
+
+    A página não pode se minimizar sozinha (o JavaScript não tem esse poder), então quem faz isso é o
+    programa, pelo sistema operacional. Se não der, nada acontece e a janela continua onde estava.
+    """
+    try:
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+            user32 = ctypes.windll.user32
+            janelas: "list[int]" = []
+
+            @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+            def varrer(hwnd, _):
+                if user32.IsWindowVisible(hwnd):
+                    n = user32.GetWindowTextLengthW(hwnd)
+                    if n:
+                        buf = ctypes.create_unicode_buffer(n + 1)
+                        user32.GetWindowTextW(hwnd, buf, n + 1)
+                        if trecho_titulo in buf.value:
+                            janelas.append(hwnd)
+                return True
+
+            user32.EnumWindows(varrer, 0)
+            for hwnd in janelas:
+                user32.ShowWindow(hwnd, 6)  # SW_MINIMIZE
+        elif sys.platform == "darwin":
+            # Cmd+M na janela da frente (o navegador acabou de receber o clique). Precisa da permissão de
+            # Acessibilidade para o Terminal; sem ela, simplesmente não minimiza.
+            subprocess.run(["osascript", "-e", 'tell application "System Events" to keystroke "m" using command down'],
+                           capture_output=True, timeout=5)
+        elif shutil.which("xdotool"):
+            subprocess.run(["xdotool", "search", "--name", trecho_titulo, "windowminimize"],
+                           capture_output=True, timeout=5)
+        elif shutil.which("wmctrl"):
+            subprocess.run(["wmctrl", "-r", trecho_titulo, "-b", "add,hidden"], capture_output=True, timeout=5)
+    except Exception:
+        pass
+
+
 def ler_linha(prompt: str, evento: Optional[threading.Event] = None) -> Optional[str]:
     """Lê uma linha do teclado; devolve None se 'evento' disparar antes (ex.: clique no navegador)."""
     if evento is None or not sys.stdin.isatty():
@@ -797,6 +865,8 @@ def perguntar_poster(texto: str, padrao: str, servidor: Optional[ServidorGaleria
     if resposta is None:  # clicou no navegador
         sys.stdout.write("\r\033[K" if COR else "\n")
         ok(f"Pôster {servidor.numero} escolhido no navegador")
+        time.sleep(0.4)  # deixa a página receber a resposta antes de minimizar
+        minimizar_navegador(f"Pôsteres — {servidor.titulo}")
         escolha = str(servidor.numero)
         servidor.escolhido.clear()
         return escolha
@@ -1129,15 +1199,15 @@ def escolher_arquivos(pasta: Path) -> "Optional[list[Path]]":
         lista = videos
 
 
-def destino_unico(pasta: Path, nome: str, fonte: Path, reservados: set) -> Path:
+def destino_unico(pasta: Path, nome: str, fonte: Path, reservados: set, ext: str = ".mp4") -> Path:
     def ocupado(c: Path) -> bool:
         if chave_caminho(c) in reservados:
             return True
         return c.exists() and not mesmo_arquivo(c, fonte)
 
-    candidato, n = pasta / f"{nome}.mp4", 1
+    candidato, n = pasta / f"{nome}{ext}", 1
     while ocupado(candidato):
-        candidato = pasta / f"{nome} ({n}).mp4"
+        candidato = pasta / f"{nome} ({n}){ext}"
         n += 1
     reservados.add(chave_caminho(candidato))
     return candidato
@@ -1166,7 +1236,7 @@ def garantir_utf8(origem: Path, sessao: Sessao) -> Path:
 
 
 def preparar_imagem(caminho: Path, sessao: Sessao) -> Path:
-    """MP4 só aceita JPEG/PNG como capa: converte qualquer outro formato."""
+    """Capa embutida: JPEG/PNG entram como estão; qualquer outro formato é convertido para JPEG."""
     if caminho.suffix.lower() in {".jpg", ".jpeg", ".png"}:
         return caminho
     saida = sessao.arquivo_temp(".jpg")
@@ -1320,7 +1390,7 @@ def escolher_capa(nome: str, sessao: Sessao) -> Optional[Path]:
 def descrever_faixas(midia: Midia) -> None:
     for i, s in enumerate(midia.legendas):
         info = f"{s.idioma} · {s.codec}" + (f" · {s.titulo}" if s.titulo else "")
-        extra = "" if s.e_texto else pintar("  (imagem: não dá para extrair/manter)", AMARELO)
+        extra = "" if s.e_texto else pintar("  (imagem: não cabe no MP4 nem dá para extrair; será ignorada)", AMARELO)
         print(f"  {pintar(f'[{i}]', CIANO, NEGRITO)} {info}{extra}")
 
 
@@ -1343,10 +1413,11 @@ def planejar_legendas_embutidas(midia: Midia) -> "tuple[list[int], list[int]]":
     secao("Legendas embutidas")
     descrever_faixas(midia)
     texto = [i for i, s in enumerate(midia.legendas) if s.e_texto]
-    if not texto:
-        return [], []
-    extrair = pedir_faixas("Extrair para .srt?", texto, False)
-    manter = pedir_faixas("Manter dentro do MP4?", texto, midia.caminho.suffix.lower() == ".mp4")
+    imagem = len(midia.legendas) - len(texto)
+    if imagem:
+        aviso(f"{imagem} legenda(s) de imagem (PGS/VobSub) não cabem no MP4 e ficam de fora.")
+    extrair = pedir_faixas("Extrair para .srt?", texto, False) if texto else []
+    manter = pedir_faixas("Manter dentro do MP4?", texto, True) if texto else []
     repetidas = sorted(set(extrair) & set(manter))
     if repetidas:
         aviso(f"Legenda(s) {', '.join(map(str, repetidas))} em 'extrair' e 'manter': alguns players vão mostrá-la "
@@ -1487,10 +1558,6 @@ def planejar(fonte: Path, apenas_capa: bool, sessao: Sessao, posicao: int, total
         nome = Path(nome).stem
     nome = sanitizar(nome) or fonte.stem
 
-    destino = destino_unico(sessao.pasta, nome, fonte, sessao.reservados)
-    if destino.stem != nome:
-        aviso(f"Já existe '{nome}.mp4'; vou salvar como '{destino.name}'.")
-
     capa = None
     sessao.tmdb_id = None
     secao("Capa")
@@ -1509,6 +1576,9 @@ def planejar(fonte: Path, apenas_capa: bool, sessao: Sessao, posicao: int, total
         titulo_busca, ano_busca = parse_titulo_ano(nome)
         externas = planejar_legendas_externas(midia, sessao, titulo_busca, ano_busca)
 
+    destino = destino_unico(sessao.pasta, nome, fonte, sessao.reservados)
+    if destino.stem != nome:
+        aviso(f"Já existe '{nome}.mp4'; vou salvar como '{destino.name}'.")
     return Job(midia, destino, parse_titulo_ano(nome)[0], extrair, manter, externas, capa)
 
 
@@ -1583,12 +1653,21 @@ def resumir(jobs: "list[Job]", sessao: Sessao) -> "list[str]":
     for n, job in enumerate(jobs, 1):
         m = job.midia
         print(f"\n  {pintar(str(n) + '.', CIANO, NEGRITO)} {m.caminho.name}  {pintar('→', CINZA)}  {pintar(job.destino.name, VERDE, NEGRITO)}")
+        ext = m.caminho.suffix.lower().lstrip(".") or "?"
+        if ext == "mp4":
+            print(f"     {pintar('contêiner', CINZA)} já é MP4 (refaz o arquivo para aplicar capa e legendas)")
+        else:
+            print(f"     {pintar('contêiner', CINZA)} {ext} → mp4")
         if m.video_copiavel:
             video = f"copiar ({m.codec_video})"
         else:
             video = f"recodificar {m.codec_video} → h264"
             avisos.append(f"'{m.caminho.name}': vídeo {m.codec_video} será recodificado (demora bem mais).")
-        audios = ", ".join("copiar" if a.codec in CODECS_AUDIO_COPIAVEIS else f"{a.codec}→aac" for a in m.audio) or "nenhum"
+        def rotulo_audio(a: Faixa) -> str:
+            if a.codec in CODECS_AUDIO_COPIAVEIS:
+                return "copiar"
+            return f"{a.codec}→{'ac3' if a.codec in CODECS_AUDIO_PARA_AC3 else 'aac'}"
+        audios = ", ".join(rotulo_audio(a) for a in m.audio) or "nenhum"
         print(f"     {pintar('vídeo', CINZA)}   {video}")
         print(f"     {pintar('áudio', CINZA)}   {audios}")
 
@@ -1600,7 +1679,8 @@ def resumir(jobs: "list[Job]", sessao: Sessao) -> "list[str]":
         print(f"     {pintar('legendas', CINZA)} {', '.join(legs) if legs else 'nenhuma'}")
         if job.extrair:
             print(f"     {pintar('extrair', CINZA)}  {len(job.extrair)} arquivo(s) .srt")
-        print(f"     {pintar('capa', CINZA)}     {'sim' if job.capa else 'não'}")
+        capa_txt = "nova" if job.capa else ("mantém a que já tem" if m.capas else "não")
+        print(f"     {pintar('capa', CINZA)}     {capa_txt}")
         if job.destino == m.caminho:
             print(f"     {pintar('original', CINZA)} atualizado no lugar")
         elif politica != "manter" and m.caminho.parent == sessao.pasta:
@@ -1624,7 +1704,7 @@ def resumir(jobs: "list[Job]", sessao: Sessao) -> "list[str]":
 # =============================================================================
 
 def montar_comando(job: Job, saida: Path, otimizar_streaming: bool = False) -> "list[str]":
-    """Monta UM comando ffmpeg que converte, embute legendas e anexa a capa de uma vez."""
+    """Monta UM comando ffmpeg que converte para MP4, embute legendas e anexa a capa de uma vez."""
     m = job.midia
     cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostats", "-progress", "pipe:1", "-y", "-i", str(m.caminho)]
     entrada, entradas_ext = 1, []
@@ -1650,7 +1730,7 @@ def montar_comando(job: Job, saida: Path, otimizar_streaming: bool = False) -> "
     if m.video_copiavel:
         cmd += ["-c:v:0", "copy"]
         if m.codec_video == "hevc":
-            cmd += ["-tag:v:0", "hvc1"]  # compatibilidade com Apple/TVs
+            cmd += ["-tag:v:0", "hvc1"]  # compatibilidade com Apple/TVs/Windows
     else:
         cmd += ["-c:v:0", "libx264", "-preset", "medium", "-crf", "20", "-pix_fmt", "yuv420p"]
     if entrada_capa is not None:
@@ -1659,6 +1739,10 @@ def montar_comando(job: Job, saida: Path, otimizar_streaming: bool = False) -> "
     for i, a in enumerate(m.audio):
         if a.codec in CODECS_AUDIO_COPIAVEIS:
             cmd += [f"-c:a:{i}", "copy"]
+        elif a.codec in CODECS_AUDIO_PARA_AC3:
+            cmd += [f"-c:a:{i}", "ac3", f"-b:a:{i}", "640k" if a.canais > 2 else "192k"]
+            if a.canais >= 6:
+                cmd += [f"-ac:a:{i}", "6"]  # AC3 vai no máximo até 5.1 (7.1 é reduzido para 5.1)
         else:
             cmd += [f"-c:a:{i}", "aac", f"-b:a:{i}", "384k" if a.canais > 2 else "192k"]
             if a.canais >= 6:
@@ -1674,11 +1758,11 @@ def montar_comando(job: Job, saida: Path, otimizar_streaming: bool = False) -> "
             base = titulo or IDIOMAS.get(idioma, idioma.upper())
             vezes[base] = vezes.get(base, 0) + 1
             nomes.append(base if vezes[base] == 1 else f"{base} {vezes[base]}")
-        for n, (idioma, titulo) in enumerate(faixas):
-            nome = nomes[n]
+        for n, (idioma, _) in enumerate(faixas):
             # O MP4 descarta a tag "title"; o nome visível da faixa vai em "handler_name".
-            cmd += [f"-metadata:s:s:{n}", f"language={idioma}", f"-metadata:s:s:{n}", f"handler_name={nome}",
-                    f"-disposition:s:{n}", "default" if n == padrao else "0"]
+            # +/- default mexe só nesse sinalizador e preserva "forced" e "SDH" das faixas originais.
+            cmd += [f"-metadata:s:s:{n}", f"language={idioma}", f"-metadata:s:s:{n}", f"handler_name={nomes[n]}",
+                    f"-disposition:s:{n}", "+default" if n == padrao else "-default"]
 
     cmd += ["-map_metadata", "0", "-map_chapters", "0", "-metadata", f"title={job.titulo_meta}"]
     if otimizar_streaming:
@@ -1713,13 +1797,30 @@ def tratar_original(job: Job, sessao: Sessao) -> None:
         shutil.move(str(fonte), str(proximo_livre(pasta_orig / fonte.name)))
 
 
+def extrair_capa_existente(m: Midia, sessao: Sessao) -> Optional[Path]:
+    """Tira a capa que o arquivo de origem já traz (MKV ou MP4) para reanexá-la no arquivo novo."""
+    if m.capa_idx is None:
+        return None
+    saida = sessao.arquivo_temp(m.capa_ext)
+    cp = _executar(["ffmpeg", "-y", "-loglevel", "error", "-i", str(m.caminho), "-map", f"0:v:{m.capa_idx}",
+                    "-frames:v", "1", "-c", "copy", str(saida)])
+    return saida if cp.returncode == 0 and saida.exists() and saida.stat().st_size > 0 else None
+
+
 def executar_job(job: Job, sessao: Sessao) -> Resultado:
     inicio = time.monotonic()
     parcial = job.destino.with_name(job.destino.name + ".parte")
     try:
         extrair_legendas(job)
         sincronizar_externas(job, sessao)
-        executar_ffmpeg(montar_comando(job, parcial, sessao.cfg.otimizar_streaming), job.midia.duracao, "Processando")
+        if not job.capa and job.midia.capas:
+            job.capa = extrair_capa_existente(job.midia, sessao)
+            if not job.capa:
+                aviso("Não consegui aproveitar a capa que o arquivo já tinha; ela não entra no arquivo novo.")
+        try:
+            executar_ffmpeg(montar_comando(job, parcial, sessao.cfg.otimizar_streaming), job.midia.duracao, "Processando")
+        except ErroProcessamento as e:
+            raise ErroProcessamento(f"{e}\n  O original continua intacto.")
         if not parcial.exists() or parcial.stat().st_size == 0:
             raise ErroProcessamento("O FFmpeg não gerou o arquivo de saída.")
         os.replace(parcial, job.destino)
@@ -1803,9 +1904,9 @@ def configurar(cfg: Config, primeira_vez: bool) -> None:
     print("   1 - Mover para a subpasta 'originais' (seguro)\n   2 - Manter onde está\n   3 - Apagar")
     escolha = perguntar("Opção", {"mover": "1", "manter": "2", "apagar": "3"}.get(cfg.originais, "1"))
     cfg.originais = {"1": "mover", "2": "manter", "3": "apagar"}.get(escolha, cfg.originais)
-    cfg.nome_minusculo = confirmar("Sugerir nomes em minúsculas separados por _ (ex: the_matrix_1999)?", cfg.nome_minusculo)
     dica("Otimizar para streaming move o índice do MP4 para o início, mas reescreve o arquivo inteiro no fim.")
     cfg.otimizar_streaming = confirmar("Otimizar o MP4 para streaming (mais lento no final)?", cfg.otimizar_streaming)
+    cfg.nome_minusculo = confirmar("Sugerir nomes em minúsculas separados por _ (ex: the_matrix_1999)?", cfg.nome_minusculo)
     cfg.animacao = confirmar("Mostrar a animação de abertura?", cfg.animacao)
     cfg.salvar()
     ok(f"Configurações salvas em {ARQ_CONFIG}")
